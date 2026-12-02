@@ -6,7 +6,9 @@ use tauri::{AppHandle, Emitter};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(windows)]
-use uds_compat::UnixStream;
+mod windows_socket;
+#[cfg(windows)]
+use windows_socket::UnixStream;
 use tokio::sync::{Mutex, oneshot};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
