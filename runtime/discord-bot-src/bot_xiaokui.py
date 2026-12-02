@@ -35,7 +35,7 @@ CODEX_MODEL = (os.getenv("CODEX_MODEL") or "").strip() or None
 CODEX_CWD = Path(os.getenv("CODEX_CWD", ".")).resolve()
 CODEX_TURN_TIMEOUT_SEC = int(os.getenv("CODEX_TURN_TIMEOUT_SEC", "0") or "0")
 CODEX_TRANSPORT = os.getenv("CODEX_TRANSPORT", "stdio").strip().lower() or "stdio"
-CODEX_WS_URL = os.getenv("CODEX_WS_URL", "ws://127.0.0.1:45888").strip()
+CODEX_WS_URL = os.getenv("CODEX_WS_URL", "").strip()
 CODEX_CONNECT_RETRIES = max(1, int(os.getenv("CODEX_CONNECT_RETRIES", "4") or "4"))
 CODEX_RETRY_BASE_SEC = max(1, int(os.getenv("CODEX_RETRY_BASE_SEC", "2") or "2"))
 THREAD_MAP_PATH = TEMP_DIR / "xiaokui_threads.json"
@@ -506,6 +506,8 @@ class WebSocketTransport(CodexTransport):
 
 def create_transport(mode: str, codex_path: str, cwd: Path, ws_url: str) -> CodexTransport:
     if mode == "ws":
+        if not ws_url:
+            raise ValueError("使用 ws 模式時請設定 CODEX_WS_URL")
         return WebSocketTransport(ws_url)
     if mode != "stdio":
         log.warning(f"未知 transport={mode}，回退到 stdio")

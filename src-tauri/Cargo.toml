@@ -23,4 +23,6 @@ tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["process", "io-util", "sync", "rt-multi-thread", "time"] }
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
-which = "7"
+
+[target.'cfg(windows)'.dependencies]
+uds-compat = "0.1"

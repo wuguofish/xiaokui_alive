@@ -187,22 +187,24 @@ async fn start_codex(
     state: tauri::State<'_, AppState>,
     working_dir: String,
     model: Option<String>,
-    port: Option<u16>,
 ) -> Result<(), String> {
     let model_str = model.and_then(|m| {
         let trimmed = m.trim().to_string();
         if trimmed.is_empty() { None } else { Some(trimmed) }
     });
-    let ws_port = port.unwrap_or(45888);
+    let cwd = std::path::absolute(&working_dir).map_err(|e| format!("工作目錄無效：{e}"))?;
+    if !cwd.is_dir() {
+        return Err(format!("找不到工作目錄：{}", cwd.display()));
+    }
 
     {
         let mut wd = state.working_dir.lock().await;
-        *wd = working_dir.clone();
+        *wd = cwd.to_string_lossy().into_owned();
         let mut m = state.model.lock().await;
         *m = model_str;
     }
 
-    codex::start(app, state.codex_process.clone(), &working_dir, ws_port).await
+    codex::start(app, state.codex_process.clone()).await
 }
 
 #[tauri::command]

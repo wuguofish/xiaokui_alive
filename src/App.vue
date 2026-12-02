@@ -14,7 +14,7 @@ import ToolIndicator from './components/ToolIndicator.vue'
 const appVersion = __APP_VERSION__
 
 // === 階段狀態 ===
-type AppPhase = 'launch' | 'connecting' | 'running'
+type AppPhase = 'launch' | 'connecting' | 'select' | 'running'
 const phase = ref<AppPhase>('launch')
 
 // === 啟動參數 ===
@@ -35,7 +35,7 @@ const modelOptions = [
   { value: 'gpt-4.1-mini', label: 'GPT-4.1-mini' },
 ]
 const selectedModel = ref('')
-const wsPort = ref(45888)
+const connectionError = ref('')
 const resumeThreadId = ref('')
 
 // === Discord Bot ===
@@ -384,25 +384,25 @@ async function pickWorkingDir() {
   }
 }
 
-// === 啟動 Codex App-Server ===
 // === Step 1: 連線 app-server ===
 async function connectServer() {
+  connectionError.value = ''
   phase.value = 'connecting'
 
   try {
     await invoke('start_codex', {
       workingDir: workingDir.value,
       model: selectedModel.value || undefined,
-      port: wsPort.value,
     })
 
+    phase.value = 'select'
     // 啟動 Discord 活動 watcher
     await invoke('start_discord_watcher')
 
     // 載入 thread 列表
     await loadThreads()
   } catch (err) {
-    console.error('連線失敗:', err)
+    connectionError.value = String(err)
     phase.value = 'launch'
   }
 }
@@ -579,21 +579,11 @@ onUnmounted(() => {
           </select>
         </div>
 
-        <!-- WebSocket Port -->
-        <div class="option-group">
-          <label class="option-label">WebSocket Port</label>
-          <input
-            v-model.number="wsPort"
-            class="session-input"
-            type="number"
-            placeholder="45888"
-          />
-          <span class="port-hint">Discord Bot 也會連到這個 port</span>
-        </div>
+        <p v-if="connectionError" role="alert" class="connection-error">{{ connectionError }}</p>
 
         <!-- 連線按鈕 -->
         <button class="launch-btn" @click="connectServer">
-          🌻 啟動 Codex
+          🌻 連線到 Codex
         </button>
       </div>
 
@@ -603,7 +593,8 @@ onUnmounted(() => {
     </div>
 
     <!-- ===== Step 2: 選擇對話（連線後）===== -->
-    <div v-else-if="phase === 'connecting'" class="launch-screen">
+    <div v-else-if="phase === 'connecting'" class="launch-screen">正在連線到 Codex 常駐程式…</div>
+    <div v-else-if="phase === 'select'" class="launch-screen">
       <div class="launch-left">
         <h1 class="launch-title">Xiaokui Alive</h1>
         <p class="launch-subtitle">已連線 ✅ 選擇對話</p>
@@ -753,7 +744,7 @@ onUnmounted(() => {
       <div class="status-bar">
         <span class="status-item">📁 {{ workingDir }}</span>
         <span v-if="threadId" class="status-item status-tag">🧵 {{ threadId.slice(0, 8) }}...</span>
-        <span v-if="isProcessAlive" class="status-item status-tag online-tag">● ws://localhost:{{ wsPort }}</span>
+        <span v-if="isProcessAlive" class="status-item status-tag online-tag">● Codex 常駐程式已連線</span>
         <span v-else class="status-item status-tag offline-tag">● 離線</span>
         <button
           class="discord-bot-btn"
@@ -908,9 +899,9 @@ html, body, #app {
   cursor: pointer;
 }
 
-.port-hint {
-  font-size: 11px;
-  color: #b0a898;
+.connection-error {
+  color: #983519;
+  overflow-wrap: anywhere;
 }
 
 .dir-picker {

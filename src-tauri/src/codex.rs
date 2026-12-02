@@ -3,7 +3,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
-use tokio::process::Command;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+#[cfg(windows)]
+use uds_compat::UnixStream;
 use tokio::sync::{Mutex, oneshot};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -45,83 +48,17 @@ pub enum CodexEvent {
 
 // ── WebSocket writer type ───────────────────────────
 
-type WsWriter = Arc<Mutex<
-    futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>
-        >,
-        WsMessage,
-    >
->>;
+type Socket = tokio_tungstenite::WebSocketStream<UnixStream>;
+type WsWriter = futures_util::stream::SplitSink<Socket, WsMessage>;
 
-// ── CodexProcess 狀態管理 ───────────────────────────
-
+#[derive(Default)]
 pub struct CodexProcess {
-    pub child: Option<tokio::process::Child>,
     ws_writer: Option<WsWriter>,
+    reader: Option<tokio::task::JoinHandle<()>>,
     next_request_id: u64,
     pending_requests: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
     pub current_thread_id: Option<String>,
-    pub port: u16,
 }
-
-impl Default for CodexProcess {
-    fn default() -> Self {
-        Self {
-            child: None,
-            ws_writer: None,
-            next_request_id: 0,
-            pending_requests: HashMap::new(),
-            current_thread_id: None,
-            port: 45888,
-        }
-    }
-}
-
-// ── 找到 codex 執行檔 ──────────────────────────────
-
-fn resolve_codex_path() -> Result<String, String> {
-    if let Ok(path) = which::which("codex.cmd") {
-        return Ok(path.to_string_lossy().to_string());
-    }
-    if let Ok(path) = which::which("codex.exe") {
-        return Ok(path.to_string_lossy().to_string());
-    }
-    if let Ok(path) = which::which("codex") {
-        return Ok(path.to_string_lossy().to_string());
-    }
-
-    // Fallback: Codex CLI ships its own binary into `~/.codex/.sandbox-bin/`
-    // when installed via the official installer. That directory is *not* on
-    // PATH by default, so `which` misses it even though a fully-working CLI
-    // is right there. Probe it explicitly before giving up.
-    if let Some(home) = dirs::home_dir() {
-        let candidates = if cfg!(windows) {
-            vec!["codex.exe", "codex.cmd", "codex"]
-        } else {
-            vec!["codex"]
-        };
-        for name in candidates {
-            let p = home.join(".codex").join(".sandbox-bin").join(name);
-            if p.is_file() {
-                return Ok(p.to_string_lossy().to_string());
-            }
-        }
-    }
-
-    Err("找不到 codex 執行檔，請確認已安裝 Codex CLI".to_string())
-}
-
-// ── Windows: 隱藏子程序 console ────────────────────
-
-#[cfg(windows)]
-fn hide_console(cmd: &mut Command) {
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn hide_console(_cmd: &mut Command) {}
 
 // ── JSON-RPC 送出（透過 WebSocket）─────────────────
 
@@ -137,7 +74,6 @@ async fn send_request(
         let mut proc = process.lock().await;
         proc.next_request_id += 1;
         request_id = proc.next_request_id;
-        proc.pending_requests.insert(request_id, tx);
 
         let msg = json!({
             "id": request_id,
@@ -145,40 +81,18 @@ async fn send_request(
             "params": params,
         });
 
-        let writer = proc.ws_writer.as_ref()
+        let writer = proc.ws_writer.as_mut()
             .ok_or("WebSocket 尚未連線")?;
         let text = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
-        writer.lock().await.send(WsMessage::Text(text.into()))
+        writer.send(WsMessage::Text(text.into()))
             .await
             .map_err(|e| format!("WebSocket 送出失敗: {}", e))?;
+        proc.pending_requests.insert(request_id, tx);
     }
 
     eprintln!("[Codex] → request id={} method={}", request_id, method);
 
     rx.await.map_err(|_| "request channel 已關閉".to_string())?
-}
-
-/// 送出 notification（無 id，不等回應）
-async fn send_notification(
-    process: &Arc<Mutex<CodexProcess>>,
-    method: &str,
-    params: Value,
-) -> Result<(), String> {
-    let proc = process.lock().await;
-    let msg = json!({
-        "method": method,
-        "params": params,
-    });
-
-    let writer = proc.ws_writer.as_ref()
-        .ok_or("WebSocket 尚未連線")?;
-    let text = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
-    writer.lock().await.send(WsMessage::Text(text.into()))
-        .await
-        .map_err(|e| format!("WebSocket 送出失敗: {}", e))?;
-
-    eprintln!("[Codex] → notification method={}", method);
-    Ok(())
 }
 
 fn apply_model(params: &mut Value, model: Option<&str>) {
@@ -194,14 +108,10 @@ fn apply_model(params: &mut Value, model: Option<&str>) {
 // ── WebSocket reader 背景任務 ───────────────────────
 
 fn spawn_ws_reader(
-    mut reader: futures_util::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>
-        >
-    >,
+    mut reader: futures_util::stream::SplitStream<Socket>,
     process: Arc<Mutex<CodexProcess>>,
     app: AppHandle,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(msg_result) = reader.next().await {
             match msg_result {
@@ -214,30 +124,21 @@ fn spawn_ws_reader(
                 }
                 Ok(WsMessage::Close(_)) => {
                     eprintln!("[Codex] WebSocket 已關閉");
-                    let _ = app.emit("codex-event", CodexEvent::ProcessExited);
                     break;
                 }
                 Ok(_) => {} // Ping/Pong/Binary — ignore
                 Err(e) => {
                     eprintln!("[Codex] WebSocket 錯誤: {}", e);
-                    let _ = app.emit("codex-event", CodexEvent::ProcessExited);
                     break;
                 }
             }
         }
-    });
-}
-
-/// 背景 stderr reader（只做 log）
-fn spawn_stderr_reader(stderr: tokio::process::ChildStderr) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    tokio::spawn(async move {
-        let reader = BufReader::new(stderr);
-        let mut lines = reader.lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            eprintln!("[Codex stderr] {}", line);
-        }
-    });
+        let mut proc = process.lock().await;
+        proc.ws_writer = None;
+        proc.current_thread_id = None;
+        proc.pending_requests.clear();
+        let _ = app.emit("codex-event", CodexEvent::ProcessExited);
+    })
 }
 
 // ── 訊息路由 ────────────────────────────────────────
@@ -379,120 +280,63 @@ async fn handle_message(
 
 // ── 公開 API ────────────────────────────────────────
 
-/// 啟動 codex app-server（WebSocket）+ 初始化握手
-pub async fn start(
-    app: AppHandle,
-    process: Arc<Mutex<CodexProcess>>,
-    working_dir: &str,
-    port: u16,
-) -> Result<(), String> {
-    // 先停止舊的
-    stop(process.clone()).await?;
-
-    let codex_path = resolve_codex_path()?;
-    let ws_url = format!("ws://127.0.0.1:{}", port);
-    eprintln!("[Codex] 使用: {} ({})", codex_path, ws_url);
-
-    // 1. Spawn app-server with WebSocket listener
-    let mut cmd = Command::new(&codex_path);
-    // The GUI only connects locally. Keep the listener on loopback so newer
-    // app-server releases do not require non-loopback WebSocket authentication.
-    cmd.args(["app-server", "--listen", &format!("ws://127.0.0.1:{}", port)]);
-    cmd.current_dir(working_dir);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::piped());
-    hide_console(&mut cmd);
-
-    let mut child = cmd.spawn()
-        .map_err(|e| format!("啟動 codex app-server 失敗: {}", e))?;
-
-    let stderr = child.stderr.take();
-    if let Some(stderr) = stderr {
-        spawn_stderr_reader(stderr);
-    }
-
-    // 儲存 child process
-    {
-        let mut proc = process.lock().await;
-        proc.child = Some(child);
-        proc.port = port;
-        proc.next_request_id = 0;
-        proc.pending_requests.clear();
-        proc.current_thread_id = None;
-    }
-
-    // 2. 等待 app-server 啟動，然後連接 WebSocket（重試）
-    let mut connected = false;
-    for attempt in 1..=10 {
-        tokio::time::sleep(tokio::time::Duration::from_millis(500 * attempt)).await;
-        eprintln!("[Codex] WebSocket 連線嘗試 {}/10...", attempt);
-
-        match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((ws_stream, _)) => {
-                eprintln!("[Codex] ✅ WebSocket 已連線");
-                let (writer, reader) = ws_stream.split();
-                let ws_writer = Arc::new(Mutex::new(writer));
-
-                {
-                    let mut proc = process.lock().await;
-                    proc.ws_writer = Some(ws_writer);
+async fn connect_socket() -> Result<Socket, String> {
+    let home = dirs::home_dir().ok_or("找不到使用者家目錄")?;
+    let path = home.join(".codex/app-server-control/app-server-control.sock");
+    let stream = UnixStream::connect(&path).await.map_err(|e| format!(
+        "無法連線到 Codex 常駐程式（{}）：{}。請執行 codex app-server daemon version 確認狀態；若尚未啟動，請執行 codex app-server daemon start，再按一次連線。",
+        path.display(), e
+    ))?;
+    // The URI supplies the HTTP Host and path. The transport is the connected socket.
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/", stream)
+        .await.map_err(|e| format!("WebSocket 握手失敗：{e}"))?;
+    let init = json!({"id": 0, "method": "initialize", "params": {
+        "clientInfo": {"name": "xiaokui_alive", "version": env!("CARGO_PKG_VERSION")}
+    }});
+    ws.send(WsMessage::text(init.to_string())).await.map_err(|e| e.to_string())?;
+    loop {
+        let msg = ws.next().await.ok_or("Codex 在初始化時中斷連線")?
+            .map_err(|e| e.to_string())?;
+        if let WsMessage::Text(text) = msg {
+            let response: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            if response["id"].as_u64() == Some(0) {
+                if !response["result"].is_object() {
+                    return Err(format!("Codex 初始化失敗：{}", response["error"]));
                 }
-
-                // 啟動 reader 背景任務
-                spawn_ws_reader(reader, process.clone(), app.clone());
-                connected = true;
                 break;
             }
-            Err(e) => {
-                eprintln!("[Codex] WebSocket 連線失敗: {} (attempt {})", e, attempt);
-            }
         }
     }
+    ws.send(WsMessage::text(json!({"method":"initialized","params":{}}).to_string()))
+        .await.map_err(|e| e.to_string())?;
+    Ok(ws)
+}
 
-    if !connected {
-        stop(process.clone()).await?;
-        return Err("無法連線到 codex app-server WebSocket（10 次重試失敗）".to_string());
-    }
-
-    // 3. 初始化握手
-    let init_result = send_request(&process, "initialize", json!({
-        "clientInfo": {
-            "name": "xiaokui_alive",
-            "version": env!("CARGO_PKG_VERSION")
-        }
-    })).await?;
-    eprintln!("[Codex] initialize 成功: {}", serde_json::to_string(&init_result).unwrap_or_default());
-
-    send_notification(&process, "initialized", json!({})).await?;
-
+pub async fn start(app: AppHandle, process: Arc<Mutex<CodexProcess>>) -> Result<(), String> {
+    let mut proc = process.lock().await;
+    let ws = tokio::time::timeout(std::time::Duration::from_secs(10), connect_socket())
+        .await.map_err(|_| "Codex 常駐程式連線逾時，請確認狀態後重試")??;
+    proc.disconnect();
+    let (writer, reader) = ws.split();
+    proc.ws_writer = Some(writer);
+    proc.reader = Some(spawn_ws_reader(reader, process.clone(), app.clone()));
     let _ = app.emit("codex-event", CodexEvent::Connected);
-    eprintln!("[Codex] ✅ app-server 已連線（WebSocket port {}）", port);
-
     Ok(())
 }
 
-/// 停止 app-server
+impl CodexProcess {
+    fn disconnect(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
+        self.ws_writer = None;
+        self.pending_requests.clear();
+        self.current_thread_id = None;
+    }
+}
+
 pub async fn stop(process: Arc<Mutex<CodexProcess>>) -> Result<(), String> {
-    let mut proc = process.lock().await;
-
-    // 關閉 WebSocket
-    if let Some(ref writer) = proc.ws_writer {
-        let _ = writer.lock().await.close().await;
-    }
-    proc.ws_writer = None;
-
-    // Kill process
-    if let Some(ref mut child) = proc.child {
-        let _ = child.kill().await;
-        eprintln!("[Codex] app-server 已停止");
-    }
-    proc.child = None;
-    proc.current_thread_id = None;
-
-    for (_, tx) in proc.pending_requests.drain() {
-        let _ = tx.send(Err("app-server 已停止".to_string()));
-    }
+    process.lock().await.disconnect();
     Ok(())
 }
 

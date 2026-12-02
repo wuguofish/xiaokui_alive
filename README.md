@@ -12,7 +12,7 @@
 
 ## 目前定位
 
-- GUI 啟動與管理 Codex app-server
+- GUI 連到 Codex 管理的共用 app-server 常駐程式
 - 建立 / 續接 thread，並顯示對話歷史
 - 顯示小葵 Avatar、工具呼叫、Discord 活動
 - 可從 GUI 啟停 Discord Bot
@@ -25,7 +25,7 @@
 - **Codex app-server GUI** — 直接從桌面介面建立或續接對話
 - **小葵 Avatar** — 依事件切換 idle、thinking、working、complete、error 狀態
 - **忙碌狀態文字** — 小葵風格的隨機提示
-- **啟動設定畫面** — 選擇工作目錄、Model、WebSocket port、對話模式
+- **啟動設定畫面** — 選擇工作目錄、Model、對話模式
 - **Session 管理** — 瀏覽歷史對話，點擊續接
 - **自訂輸入框** — 支援 Shift+Enter 換行，Ctrl+Enter 送出，Ctrl+V 貼圖
 - **Discord 整合** — GUI 內可看到 Discord activity，並控制 Bot 狀態
@@ -58,10 +58,11 @@
 
 ### 啟動設定
 
-1. 選擇工作目錄（📂 按鈕開啟資料夾選擇器）
-2. 選擇新對話或續接歷史對話
-3. 設定 Thinking Mode、Edit Mode、Discord Channel
-4. 按 🚀 啟動 Claude
+1. 在終端機執行 `codex app-server daemon version`。若常駐程式尚未啟動，執行 `codex app-server daemon start`。
+2. 開啟 Xiaokui Alive，選擇工作目錄與 Model，按「🌻 連線到 Codex」。
+3. 選擇建立新對話或續接歷史對話。
+
+桌面程式透過 `~/.codex/app-server-control/app-server-control.sock` 上的 WebSocket 連線。關閉視窗會中斷桌面程式的連線，常駐程式可繼續服務其他用戶端。
 
 ### 對話
 
